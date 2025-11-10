@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hochwasser-Simulationswerkzeug (DEM-basiert)</title>
+
+    <script src="https://cesium.com/downloads/cesiumjs/releases/1.95/Build/Cesium/Cesium.js"></script>
+    <link href="https://cesium.com/downloads/cesiumjs/releases/1.95/Build/Cesium/Widgets/widgets.css" rel="stylesheet"/>
+    <style>
+        html,body,#cesiumContainer { width:100%; height:100%; margin:0; padding:0; font-family:Segoe UI, Tahoma, sans-serif; }
+        #controlPanel {
+            position:absolute; top:10px; left:0px; z-index:1000; background:rgba(30,30,30,0.95);
+            color:white; padding:16px; border-radius:10px; width:400px; box-shadow:0 6px 30px rgba(0,0,0,0.5);
+        }
+        h2{ margin:0 0 12px 0; color:#4FC3F7; font-size:18px; border-bottom:2px solid #4FC3F7; padding-bottom:8px;}
+        label{display:block;font-weight:600;margin-bottom:6px;color:#E0E0E0}
+        select,button,input[type="number"],input[type="file"]{width:100%;padding:8px;border-radius:6px;border:none;font-size:14px;margin-bottom:8px}
+        .small { width:48%; display:inline-block; }
+        .row { display:flex; gap:8px; }
+        .checkbox-group{display:flex;align-items:center;gap:8px;margin-top:8px}
+        .data-table{margin-top:12px;background:rgba(0,0,0,0.25);padding:8px;border-radius:6px;font-size:13px}
+        #status{margin-top:10px;padding:8px;border-radius:6px;background:rgba(0,123,255,0.08);color:#81D4FA;text-align:center;font-size:13px}
+        .hint { font-size:12px; color:#bfcbdc; margin-top:6px }
+        .radio-group label { display: inline; margin-right: 15px; }
+        .radio-group { margin-bottom: 10px; }
+    </style>
+</head>
+<body>
+    <div id="cesiumContainer"></div>
+
+    <div id="controlPanel">
+        <h2>🌊 Hochwasser Simulation & Analyse</h2>
+
+        <div class="radio-group">
+            <label><input type="radio" name="drawMode" value="polyline" checked onchange="changeDrawMode()"> Flussbett (Linie)</label>
+            <label><input type="radio" name="drawMode" value="polygon" onchange="changeDrawMode()"> Einzugsgebiet (Polygon)</label>
+        </div>
+        
+        <div style="font-size:13px;margin-bottom:8px;color:#cfe8ff;">
+            Zeichne Klick = Punkt hinzufügen. Danach "**Zeichnung beenden**" drücken.
+        </div>
+
+        <label for="floodScenario">Hochwasserereignis</label>
+        <select id="floodScenario" onchange="changeScenario()">
+            <option value="normal">Normal (0.5 m³/s)</option>
+            <option value="winter">Winter (15 m³/s)</option>
+            <option value="5">HQ5 (38 m³/s)</option>
+            <option value="10">HQ10 (55 m³/s)</option>
+            <option value="25">HQ25 (78 m³/s)</option>
+            <option value="50">HQ50 (98 m³/s)</option>
+            <option value="100">HQ100 (125 m³/s)</option>
+                <option value="manual">Manuelle Eingabe</option>
+            <option value="custom" disabled>Eigene Daten (CSV)</option>
+        </select>
+
+        <div id="manualInputControls" style="display:none; margin-top: 10px; padding: 10px; border: 1px dashed #4FC3F7; border-radius: 6px;">
+            <label for="manualDischarge">Abfluss (m³/s)</label>
+            <input type="number" id="manualDischarge" value="50.0" min="0" step="0.1" />
+            <label for="manualWaterLevel">Wassertiefe (m)</label>
+            <input type="number" id="manualWaterLevel" value="2.5" min="0" step="0.05" />
+            <div class="hint">Werte beeinflussen die Größe und Höhe der Überflutungsfläche.</div>
+        </div>
+
+        <div class="row" style="margin-top: 10px; margin-bottom:6px;">
+            <button id="startDrawBtn" class="small">✚ Zeichnen starten</button>
+            <button id="finishDrawBtn" class="small">✅ **Zeichnung beenden**</button>
+        </div>
+        <div class="row" style="margin-bottom:6px;">
+            <button id="clearDrawBtn" class="small">🗑️ Zeichenpunkte löschen</button>
+            <button id="useDrawBtn" class="small">➡️ Geometrie übernehmen</button>
+        </div>
+        
+        <button id="removeActiveGeomBtn" onclick="removeActiveGeometry()" style="background-color: #f44336; margin-top: 5px;">❌ Aktive Geometrie entfernen</button>
+
+        <div id="riverModeControls">
+            <label for="floodStartIdx">Überflutungsgrad des Flussabschnitts (0% bis 100%)</label>
+            <input type="number" id="floodStartIdx" value="100" min="0" max="100" step="1" />
+            <div class="hint">100% flutet den gesamten gezeichneten Abschnitt, 0% flutet nur das Ende.</div>
+        </div>
+
+        <button onclick="applyFloodScenario()">🌊 Simulieren (auf DEM)</button>
+        
+        <div style="margin-top:15px; margin-bottom: 10px; padding-top: 5px; border-top: 1px solid #4a4a4a;">
+            <label for="customCsvFile">Upload eigener Flutungsdaten (CSV)</label>
+            <input type="file" id="customCsvFile" accept=".csv" onchange="loadCustomData(event)">
+            <div class="hint">CSV-Format: `lon,lat,water_depth`</div>
+        </div>
+
+        <div class="checkbox-group" id="layerOverlayCheckbox">
+            <input type="checkbox" id="showFloodOverlay" checked onchange="toggleFloodOverlay()"><label for="showFloodOverlay" style="margin:0;color:#ccc">Überflutungs-Layer anzeigen</label>
+        </div>
+        <div class="checkbox-group">
+            <input type="checkbox" id="showBuildings" checked onchange="toggleBuildings()"><label for="showBuildings" style="margin:0;color:#ccc">3D-Gebäude</label>
+        </div>
+        <div class="checkbox-group">
+            <input type="checkbox" id="showTerrain" checked onchange="toggleTerrain()"><label for="showTerrain" style="margin:0;color:#ccc">Terrain anzeigen</label>
+        </div>
+
+        <div class="data-table" id="infoBox">
+            <div><strong>Niederschlag:</strong> <span id="rainfall">-</span></div>
+            <div><strong>Abfluss:</strong> <span id="discharge">-</span></div>
+            <div><strong>Wassertiefe (max):</strong> <span id="waterLevel">-</span></div>
+            <div><strong>Überflutete Gebäude (ca.):</strong> <span id="buildingsFlooded">0</span></div>
+            <div class="hint">Die Anzahl der überfluteten Gebäude ist eine Näherung.</div>
+        </div>
+
+        <div id="status">Lade 3D-Karte...</div>
+    </div>
+
+<script>
+    // **********************************************
+    // NEUER TOKEN WURDE EINGEFÜGT!
+    // **********************************************
+    Cesium.Ion.defaultAccessToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiJlNzMxOWRlMi0zMzAzLTQ0MjAtODBhYi1hYmVlMWQwNDhmYzAiLCJpZCI6MzU4NzczLCJpYXQiOjE3NjI3NDkyNjN9.9DipQTCjdFr_nut8X-ZTFZTXKXuQJYYNFJDhDmMK8MY';
+
+    // --- Globale Variablen ---
+    const initialRiverCoordinates = [
+        [29.12400, 41.07550], [29.12250, 41.07500], [29.12130, 41.07430], [29.12089, 41.07384], 
+        [29.1185, 41.0748], [29.1155, 41.0762], [29.1120, 41.0778], [29.1080, 41.0785], 
+        [29.1040, 41.0792], [29.1005, 41.0800], [29.0970, 41.0810], [29.0935, 41.0820], 
+        [29.0905, 41.0828], [29.0865, 41.0832], [29.0830, 41.0836], [29.0790, 41.0836], 
+        [29.07300, 41.08350]
+    ];
+    let riverCoordinates = [...initialRiverCoordinates]; 
+    
+    // Startkoordinate für den initialen Flug (ungefähr die Mitte des Flusses in Istanbul/Türkei)
+    const initialCameraPosition = {
+        lon: 29.10,
+        lat: 41.07,
+        height: 5000 
+    };
+    
+    let activeFloodGeometry = 'polyline'; 
+    let customFloodData = null; 
+
+    let viewer, buildingTileset;
+    let drawHandler = null;
+    let drawing = false;
+    let drawnPoints = []; 
+    let drawPointEntities = [];
+    let drawPolylineEntity = null;
+    let drawPolygonEntity = null;
+    let floodEntities = [];
+    let activeRiverLineEntity = null; 
+    let activePolygonEntity = null; 
+    let showFloodOverlay = true; 
+
+    const scenarios = {
+        'normal': { name:'Normal', rainfall:'2-3 mm', discharge:'0.5 m³/s', waterLevel:0.25, floodExtent:0, color:Cesium.Color.fromCssColorString('rgba(100,181,246,0.85)') },
+        'winter': { name:'Winter', rainfall:'55-75 mm', discharge:'15 m³/s', waterLevel:1.3, floodExtent:80, color:Cesium.Color.fromCssColorString('rgba(66,165,245,0.85)') },
+        '5': { name:'HQ5', rainfall:'90-105 mm', discharge:'38 m³/s', waterLevel:2.2, floodExtent:140, color:Cesium.Color.fromCssColorString('rgba(255,193,7,0.8)') },
+        '10': { name:'HQ10', rainfall:'115-130 mm', discharge:'55 m³/s', waterLevel:3.0, floodExtent:200, color:Cesium.Color.fromCssColorString('rgba(255,152,0,0.8)') },
+        '25': { name:'HQ25', rainfall:'140-160 mm', discharge:'78 m³/s', waterLevel:3.9, floodExtent:280, color:Cesium.Color.fromCssColorString('rgba(255,87,34,0.85)') },
+        '50': { name:'HQ50', rainfall:'165-185 mm', discharge:'98 m³/s', waterLevel:4.8, floodExtent:360, color:Cesium.Color.fromCssColorString('rgba(244,67,54,0.85)') },
+        '100': { name:'HQ100', rainfall:'195-225 mm', discharge:'125 m³/s', waterLevel:6.2, floodExtent:480, color:Cesium.Color.fromCssColorString('rgba(183,28,28,0.9)') },
+        'manual': { name:'Manuelle Eingabe', rainfall:'Manuell', discharge:'Manuell', waterLevel:0, floodExtent:0, color:Cesium.Color.fromCssColorString('rgba(128,0,128,0.9)') },
+        'custom': { name:'Eigene Daten', rainfall:'CSV', discharge:'CSV', waterLevel:0, floodExtent:0, color:Cesium.Color.fromCssColorString('rgba(189,189,189,0.9)') }
+    };
+
+    // --- Hilfsfunktionen (unverändert) ---
+    function computeBearingDeg(lat1, lon1, lat2, lon2) {
+        const φ1 = Cesium.Math.toRadians(lat1);
+        const φ2 = Cesium.Math.toRadians(lat2);
+        const Δλ = Cesium.Math.toRadians(lon2 - lon1);
+        const y = Math.sin(Δλ) * Math.cos(φ2);
+        const x = Math.cos(φ1)*Math.sin(φ2) - Math.sin(φ1)*Math.cos(φ2)*Math.cos(Δλ);
+        let θ = Math.atan2(y, x);
+        θ = Cesium.Math.toDegrees(θ);
+        return (θ + 360) % 360;
+    }
+
+    function updateStatus(msg) { document.getElementById('status').textContent = msg; }
+    
+    function calculatePolygonArea(coords) {
+        let area = 0;
+        const numVertices = coords.length;
+        for (let i = 0; i < numVertices; i++) {
+            const [lon1, lat1] = coords[i];
+            const [lon2, lat2] = coords[(i + 1) % numVertices];
+            area += (lon1 * lat2 - lon2 * lat1);
+        }
+        return Math.abs(area / 2);
+    }
+
+    function changeScenario() {
+        const selected = document.getElementById('floodScenario').value;
+        const manualControls = document.getElementById('manualInputControls');
+        
+        if (selected === 'manual') {
+            manualControls.style.display = 'block';
+            updateInfoBox('manual');
+        } else {
+            manualControls.style.display = 'none';
+            updateInfoBox(selected);
+        }
+    }
+    
+    function updateInfoBox(scenarioKey) {
+        const config = scenarios[scenarioKey];
+        if (scenarioKey === 'manual') {
+            const discharge = document.getElementById('manualDischarge').value || '0';
+            const waterLevel = document.getElementById('manualWaterLevel').value || '0';
+            document.getElementById('rainfall').textContent = config.rainfall;
+            document.getElementById('discharge').textContent = `${parseFloat(discharge).toFixed(1)} m³/s`;
+            document.getElementById('waterLevel').textContent = `${parseFloat(waterLevel).toFixed(2)} m`;
+        } else if (config) {
+            document.getElementById('rainfall').textContent = config.rainfall;
+            document.getElementById('discharge').textContent = config.discharge;
+            document.getElementById('waterLevel').textContent = (scenarioKey === 'custom') ? 'Variabel' : `${config.waterLevel.toFixed(2)} m`;
+        }
+    }
+
+    // --- Viewer Initialisierung (Zentrale Korrektur: FlyTo) ---
+    function initViewer() {
+        // Cesium.Viewer Instanz erstellen
+        viewer = new Cesium.Viewer('cesiumContainer', {
+            // Standard Cesium World Terrain Provider verwenden
+            terrainProvider: Cesium.createWorldTerrain({ requestWaterMask:true, requestVertexNormals:true }),
+            // Optionen zur Performance-Optimierung
+            animation:false, timeline:false, baseLayerPicker:false, geocoder:false, homeButton:false, sceneModePicker:false, navigationHelpButton:false,
+            sceneMode: Cesium.SceneMode.SCENE3D,
+        });
+        
+        // Fügen Sie 3D-Gebäude hinzu
+        buildingTileset = viewer.scene.primitives.add(Cesium.createOsmBuildings());
+        viewer.scene.globe.depthTestAgainstTerrain = true; 
+        
+        updateStatus('Karte initialisiert. Fliege zur Startposition...');
+
+        // *** WICHTIG: Fliegen Sie zur Zielposition, um die 3D-Welt sichtbar zu machen. ***
+        // Wenn Sie zu weit weg sind, sehen Sie nur den leeren Globe.
+        viewer.camera.flyTo({
+            destination: Cesium.Cartesian3.fromDegrees(
+                initialCameraPosition.lon, 
+                initialCameraPosition.lat, 
+                initialCameraPosition.height
+            ),
+            duration: 2.5, // Längere Flugdauer, um das Laden abzuwarten
+            complete: function() {
+                updateStatus('Karte geladen. Du kannst jetzt zeichnen und simulieren.');
+                drawBaseRiverLine(); 
+            }
+        });
+
+        // Event-Listener Initialisierung (unverändert)
+        document.getElementById('startDrawBtn').addEventListener('click', startDrawing);
+        document.getElementById('finishDrawBtn').addEventListener('click', finishDrawing);
+        document.getElementById('clearDrawBtn').addEventListener('click', clearDrawing);
+        document.getElementById('useDrawBtn').addEventListener('click', useDrawnAsActiveGeometry);
+        document.getElementById('floodStartIdx').value = '100'; 
+        document.getElementById('floodStartIdx').min = '0';
+        document.getElementById('floodStartIdx').max = '100';
+        updateInfoBox('normal');
+        document.getElementById('manualDischarge').addEventListener('input', () => updateInfoBox('manual'));
+        document.getElementById('manualWaterLevel').addEventListener('input', () => updateInfoBox('manual'));
+    }
+
+    // --- Weitere Funktionen (unverändert beibehalten, um Fokus auf das Laden zu legen) ---
+    function drawBaseRiverLine() {
+        removeActiveGeometryEntities(); 
+        const positions = initialRiverCoordinates.map(p => Cesium.Cartesian3.fromDegrees(p[0], p[1], 5));
+        activeRiverLineEntity = viewer.entities.add({
+            name: 'Basis-Flusslinie',
+            polyline: {
+                positions: positions,
+                width: 3,
+                material: Cesium.Color.fromCssColorString('rgba(80,150,220,0.9)')
+            }
+        });
+        riverCoordinates = [...initialRiverCoordinates];
+    }
+    
+    function removeActiveGeometryEntities() {
+        if (activeRiverLineEntity) { viewer.entities.remove(activeRiverLineEntity); activeRiverLineEntity = null; }
+        if (activePolygonEntity) { viewer.entities.remove(activePolygonEntity); activePolygonEntity = null; }
+    }
+    
+    function clearFloodEntities() {
+        floodEntities.forEach(e => { viewer.entities.remove(e); });
+        floodEntities = [];
+        document.getElementById('buildingsFlooded').textContent = '0';
+    }
+
+    function removeActiveGeometry() {
+        clearFloodEntities();
+        riverCoordinates = [...initialRiverCoordinates];
+        customFloodData = null;
+        document.getElementById('customCsvFile').value = '';
+        removeActiveGeometryEntities();
+        drawBaseRiverLine(); 
+        document.getElementById('floodScenario').value = 'normal';
+        document.getElementById('floodStartIdx').value = '100'; 
+        document.getElementById('floodScenario').options.namedItem('custom').disabled = true;
+        document.getElementById('manualInputControls').style.display = 'none'; 
+        document.getElementById('showFloodOverlay').checked = true;
+        showFloodOverlay = true;
+        updateInfoBox('normal'); 
+        updateStatus('Aktive Geometrie entfernt. Basis-Flusslinie wiederhergestellt.');
+    }
+
+    function changeDrawMode() {
+        activeFloodGeometry = document.querySelector('input[name="drawMode"]:checked').value;
+        clearDrawing(false); 
+        updateStatus(`Modus: ${activeFloodGeometry === 'polyline' ? 'Flussbett (Linie)' : 'Einzugsgebiet (Polygon)'}`);
+        document.getElementById('riverModeControls').style.display = activeFloodGeometry === 'polyline' ? 'block' : 'none';
+        
+        if (riverCoordinates.length !== initialRiverCoordinates.length || activeRiverLineEntity === null) {
+            removeActiveGeometry();
+        }
+    }
+
+    function startDrawing() {
+        if (drawing) return;
+        drawing = true;
+        clearDrawing(false);
+        updateStatus('Zeichenmodus aktiv: Klicke auf die Karte um Punkte zu setzen. Drücke "Zeichnung beenden" wenn fertig.');
+
+        if (drawHandler) { drawHandler.destroy(); }
+        drawHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
+        drawHandler.setInputAction(function (click) {
+            let cartesian = viewer.scene.pickPosition(click.position);
+            if (!Cesium.defined(cartesian)) {
+                cartesian = viewer.camera.pickEllipsoid(click.position, viewer.scene.globe.ellipsoid);
+            }
+            if (!cartesian) return;
+
+            const carto = Cesium.Cartographic.fromCartesian(cartesian);
+            const lon = Cesium.Math.toDegrees(carto.longitude);
+            const lat = Cesium.Math.toDegrees(carto.latitude);
+
+            drawnPoints.push({ lon, lat, height: carto.height });
+
+            const ent = viewer.entities.add({
+                position: Cesium.Cartesian3.fromDegrees(lon, lat, carto.height + 5), 
+                point: { pixelSize: 8, color: Cesium.Color.YELLOW, outlineColor: Cesium.Color.BLACK, outlineWidth: 2 }
+            });
+            drawPointEntities.push(ent);
+
+            updateDrawingGeometry();
+        }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
+        drawHandler.setInputAction(function (click) {
+            if (drawnPoints.length > 0) {
+                const lastEnt = drawPointEntities.pop();
+                if (Cesium.defined(lastEnt)) viewer.entities.remove(lastEnt);
+                drawnPoints.pop();
+                updateDrawingGeometry();
+                updateStatus('Letzter Punkt entfernt.');
+            }
+        }, Cesium.ScreenSpaceEventType.RIGHT_CLICK);
+    }
+
+    function updateDrawingGeometry() {
+        if (drawPolylineEntity) viewer.entities.remove(drawPolylineEntity);
+        if (drawPolygonEntity) viewer.entities.remove(drawPolygonEntity);
+        if (drawnPoints.length < 2) return;
+        
+        const pos = drawnPoints.map(p => Cesium.Cartesian3.fromDegrees(p.lon, p.lat, p.height || 5));
+
+        if (activeFloodGeometry === 'polyline') {
+            drawPolylineEntity = viewer.entities.add({
+                name: 'Gezeichnete Flusslinie',
+                polyline: { positions: pos, width: 4, material: Cesium.Color.YELLOW }
+            });
+        } else if (activeFloodGeometry === 'polygon' && drawnPoints.length >= 3) {
+            drawPolygonEntity = viewer.entities.add({
+                name: 'Gezeichnetes Einzugsgebiet',
+                polygon: {
+                    hierarchy: pos,
+                    material: Cesium.Color.YELLOW.withAlpha(0.5),
+                    heightReference: Cesium.HeightReference.CLAMP_TO_GROUND 
+                }
+            });
+        }
+    }
+
+    function finishDrawing() {
+        if (!drawing) { updateStatus('Zeichenmodus ist nicht aktiv.'); return; }
+        drawing = false;
+        if (drawHandler) { drawHandler.destroy(); drawHandler = null; }
+        updateStatus(`Zeichnen beendet. Punkte: ${drawnPoints.length}. Klicke "Geometrie übernehmen".`);
+    }
+
+    function clearDrawing(removeBase=true) {
+        drawnPoints = [];
+        drawPointEntities.forEach(e => { if (Cesium.defined(e)) viewer.entities.remove(e); });
+        drawPointEntities = [];
+        if (drawPolylineEntity) { viewer.entities.remove(drawPolylineEntity); drawPolylineEntity = null; }
+        if (drawPolygonEntity) { viewer.entities.remove(drawPolygonEntity); drawPolygonEntity = null; }
+        
+        if (removeBase && activeFloodGeometry === 'polyline') {
+            if (activeRiverLineEntity && activeRiverLineEntity.name === 'Basis-Flusslinie') {
+            } else if (activeRiverLineEntity) {
+                viewer.entities.remove(activeRiverLineEntity);
+                activeRiverLineEntity = null;
+            }
+        }
+        updateStatus('Zeichnung gelöscht.');
+    }
+
+    function useDrawnAsActiveGeometry() {
+        if (drawnPoints.length < (activeFloodGeometry === 'polyline' ? 2 : 3)) { 
+            updateStatus(`Zeichne mindestens ${activeFloodGeometry === 'polyline' ? '2 Punkte für die Linie' : '3 Punkte für das Polygon'}.`); 
+            return; 
+        }
+        
+        removeActiveGeometryEntities();
+        clearFloodEntities(); 
+
+        riverCoordinates = drawnPoints.map(p => [p.lon, p.lat]);
+
+        if (activeFloodGeometry === 'polyline') {
+            const positions = riverCoordinates.map(p => Cesium.Cartesian3.fromDegrees(p[0], p[1], 5));
+            activeRiverLineEntity = viewer.entities.add({
+                name: 'Aktiver Fluss (gezeichnet)',
+                polyline: { positions: positions, width: 4, material: Cesium.Color.fromCssColorString('rgba(30,220,150,0.95)') }
+            });
+            updateStatus('Gezeichneter Fluss übernommen. Wähle Überflutungsgrad und simuliere.');
+        } else if (activeFloodGeometry === 'polygon') {
+            const positions = drawnPoints.map(p => Cesium.Cartesian3.fromDegrees(p.lon, p.lat, 5));
+            activePolygonEntity = viewer.entities.add({
+                name: 'Aktives Einzugsgebiet (gezeichnet)',
+                polygon: {
+                    hierarchy: positions,
+                    material: Cesium.Color.fromCssColorString('rgba(30,220,150,0.5)'),
+                    heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+                    outline: true,
+                    outlineColor: Cesium.Color.fromCssColorString('rgba(30,220,150,0.95)')
+                }
+            });
+            updateStatus('Gezeichnetes Polygon übernommen. Wähle Szenario und simuliere.');
+        }
+        
+        clearDrawing(false); 
+        document.getElementById('floodStartIdx').value = '100'; 
+    }
+
+    function loadCustomData(event) {
+        const file = event.target.files[0];
+        if (!file) return;
+
+        const reader = new FileReader();
+        reader.onload = function(e) {
+            try {
+                const text = e.target.result;
+                const lines = text.trim().split('\n');
+                customFloodData = [];
+                for (let i = 0; i < lines.length; i++) {
+                    const parts = lines[i].split(',');
+                    if (parts.length === 3) {
+                        const lon = parseFloat(parts[0].trim());
+                        const lat = parseFloat(parts[1].trim());
+                        const depth = parseFloat(parts[2].trim());
+                        if (!isNaN(lon) && !isNaN(lat) && !isNaN(depth)) {
+                            customFloodData.push({ lon, lat, depth });
+                        }
+                    }
+                }
+                updateStatus(`Eigene Daten geladen: ${customFloodData.length} Punkte. Klicke "Simulieren"`);
+                document.getElementById('floodScenario').value = 'custom';
+                document.getElementById('floodScenario').options.namedItem('custom').disabled = false;
+                updateInfoBox('custom');
+            } catch(error) {
+                updateStatus('Fehler beim Laden der CSV: ' + error.message);
+                customFloodData = null;
+                document.getElementById('floodScenario').options.namedItem('custom').disabled = true;
+            }
+        };
+        reader.readAsText(file);
+    }
+    
+    function toggleFloodOverlay() {
+        showFloodOverlay = document.getElementById('showFloodOverlay').checked;
+        floodEntities.forEach(e => {
+            if (e.ellipse) e.ellipse.show = showFloodOverlay;
+            if (e.polygon) e.polygon.show = showFloodOverlay;
+        });
+        updateStatus(`Überflutungs-Layer ${showFloodOverlay ? 'angezeigt' : 'ausgeblendet'}.`);
+    }
+
+    function toggleBuildings() {
+        const show = document.getElementById('showBuildings').checked;
+        if (buildingTileset) buildingTileset.show = show;
+        updateStatus(`3D-Gebäude ${show ? 'angezeigt' : 'ausgeblendet'}.`);
+    }
+
+    function toggleTerrain() {
+        const show = document.getElementById('showTerrain').checked;
+        viewer.scene.globe.show = show;
+        updateStatus(`Terrain ${show ? 'angezeigt' : 'ausgeblendet'}.`);
+    }
+    
+    function countFloodedBuildingsInPolygon(sampledHeights, waterDepth) {
+        if (buildingTileset && waterDepth > 0.5) {
+            const polygonArea = calculatePolygonArea(riverCoordinates); 
+            let estimatedBuildings = Math.round(polygonArea * 50000000 * Math.max(1, waterDepth / 1.5));
+            estimatedBuildings = Math.min(estimatedBuildings, 5000); 
+
+            document.getElementById('buildingsFlooded').textContent = estimatedBuildings.toFixed(0);
+        } else {
+            document.getElementById('buildingsFlooded').textContent = '0';
+        }
+    }
+
+    async function createFloodOnDEM(scenarioKey) {
+        clearFloodEntities();
+        document.getElementById('buildingsFlooded').textContent = 'wird berechnet...';
+        
+        const isCustom = scenarioKey === 'custom' && customFloodData && customFloodData.length > 0;
+        const isManual = scenarioKey === 'manual';
+        let config = scenarios[scenarioKey];
+
+        let waterDepth, discharge, floodExtent;
+
+        if (isManual) {
+            waterDepth = parseFloat(document.getElementById('manualWaterLevel').value) || 0;
+            discharge = parseFloat(document.getElementById('manualDischarge').value) || 0;
+            floodExtent = Math.max(10, Math.min(300, 10 + discharge * 3)); 
+            config = { ...config, waterLevel: waterDepth, discharge: `${discharge.toFixed(1)} m³/s`, floodExtent: floodExtent };
+            updateInfoBox('manual');
+        } else if (!isCustom) {
+            waterDepth = config.waterLevel;
+            discharge = config.discharge;
+            floodExtent = config.floodExtent;
+            updateInfoBox(scenarioKey);
+        }
+        
+        showFloodOverlay = true;
+        document.getElementById('showFloodOverlay').checked = true;
+
+        updateStatus('DEM wird abgefragt...');
+
+        if (activeFloodGeometry === 'polyline' && (!isCustom || isManual)) {
+            let floodPercent = parseInt(document.getElementById('floodStartIdx').value || '100', 10);
+            floodPercent = Math.max(0, Math.min(floodPercent, 100)); 
+            
+            const totalPoints = riverCoordinates.length;
+            const startIndex = Math.max(0, Math.floor(totalPoints * (1 - floodPercent / 100)));
+            const floodPoints = riverCoordinates.slice(startIndex);
+
+            if (floodPoints.length < 2) {
+                if (floodPoints.length === 1 && totalPoints >= 2) {
+                    floodPoints.unshift(riverCoordinates[startIndex - 1]);
+                } else {
+                    updateStatus(`Zu wenige Punkte für Flutung (Grad: ${floodPercent}%).`);
+                    return;
+                }
+            }
+            
+            const sampleCartos = floodPoints.map(([lon, lat]) => Cesium.Cartographic.fromDegrees(lon, lat));
+            const sampled = await Cesium.sampleTerrainMostDetailed(viewer.terrainProvider, sampleCartos);
+            
+            let ellipseCenters = []; 
+
+            for (let i = 0; i < sampled.length - 1; i++) {
+                const carto = sampled[i];
+                const lat = Cesium.Math.toDegrees(carto.latitude);
+                const lon = Cesium.Math.toDegrees(carto.longitude);
+                const terrainHeight = carto.height;
+                const next = sampled[i+1];
+                const nextLat = Cesium.Math.toDegrees(next.latitude);
+                const nextLon = Cesium.Math.toDegrees(next.longitude);
+                const bearing = computeBearingDeg(lat, lon, nextLat, nextLon);
+                const rot = Cesium.Math.toRadians(bearing);
+                const rel = 1 + (1 - Math.min(terrainHeight / 120.0, 1.0)) * 1.2;
+                const localExtentMeters = floodExtent * rel;
+                const semiMajor = Math.max(Math.round(localExtentMeters), 20);
+                const semiMinor = Math.max(Math.round(localExtentMeters * 0.45), 8);
+                const baseHeight = terrainHeight + waterDepth;
+                const extrudedBottom = terrainHeight;
+                const pos = Cesium.Cartesian3.fromDegrees(lon, lat, baseHeight);
+
+                const e = viewer.entities.add({
+                    position: pos,
+                    ellipse: {
+                        semiMajorAxis: semiMajor,
+                        semiMinorAxis: semiMinor,
+                        height: baseHeight, 
+                        rotation: rot,
+                        material: config.color.withAlpha(0.55),
+                        extrudedHeight: extrudedBottom, 
+                        classificationType: Cesium.ClassificationType.BOTH,
+                        show: showFloodOverlay 
+                    }
+                });
+                floodEntities.push(e);
+                ellipseCenters.push({ lon, lat, semiMajor, semiMinor, rot, baseHeight, waterDepth });
+            }
+            document.getElementById('buildingsFlooded').textContent = 'k.A. (Ellipsen)';
+            updateStatus(`${config.name}: Überschwemmungsflächen erzeugt (${floodPercent}% des Abschnitts).`);
+
+
+        } else if (activeFloodGeometry === 'polygon' && (!isCustom || isManual)) {
+            if (riverCoordinates.length < 3) {
+                updateStatus('Zeichne zuerst ein Polygon mit mindestens 3 Punkten.');
+                return;
+            }
+            
+            const polygonCartos = riverCoordinates.map(([lon, lat]) => Cesium.Cartographic.fromDegrees(lon, lat));
+            const sampledHeights = await Cesium.sampleTerrainMostDetailed(viewer.terrainProvider, polygonCartos);
+            const groundHierarchy = sampledHeights.map(carto => Cesium.Cartesian3.fromRadians(carto.longitude, carto.latitude, carto.height));
+            const topHeights = sampledHeights.map(carto => carto.height + waterDepth);
+            
+            const floodPolygon = viewer.entities.add({
+                name: `${config.name} Einzugsgebiet Flutung (DEM-basiert)`,
+                polygon: {
+                    hierarchy: new Cesium.PolygonHierarchy(groundHierarchy),
+                    perPositionHeight: true, 
+                    extrudedHeight: new Cesium.CallbackProperty(() => {
+                        return topHeights;
+                    }, false),
+                    height: 0, 
+                    material: config.color.withAlpha(0.65),
+                    classificationType: Cesium.ClassificationType.BOTH,
+                    show: showFloodOverlay
+                }
+            });
+            floodEntities.push(floodPolygon);
+            
+            countFloodedBuildingsInPolygon(sampledHeights, waterDepth);
+            updateStatus(`${config.name}: Einzugsgebiet Flutung erzeugt (DEM-basiert).`);
+
+        } else if (isCustom) {
+            updateStatus('CSV-Flutung noch nicht vollständig implementiert.');
+            customFloodData.forEach(async data => {
+                const carto = Cesium.Cartographic.fromDegrees(data.lon, data.lat);
+                const sampled = await Cesium.sampleTerrainMostDetailed(viewer.terrainProvider, [carto]);
+                const terrainHeight = sampled[0].height;
+                const baseHeight = terrainHeight + data.depth;
+                
+                const e = viewer.entities.add({
+                    position: Cesium.Cartesian3.fromDegrees(data.lon, data.lat, baseHeight),
+                    ellipse: {
+                        semiMajorAxis: 50,
+                        semiMinorAxis: 50,
+                        height: baseHeight,
+                        material: scenarios['custom'].color.withAlpha(0.55),
+                        extrudedHeight: terrainHeight,
+                        classificationType: Cesium.ClassificationType.BOTH,
+                        show: showFloodOverlay
+                    }
+                });
+                floodEntities.push(e);
+            });
+            document.getElementById('buildingsFlooded').textContent = 'k.A. (CSV)';
+            updateStatus(`Eigene Daten: ${customFloodData.length} Flutungs-Ellipsen erzeugt.`);
+        }
+        
+        if (riverCoordinates.length > 0) {
+            const lastCoord = riverCoordinates[riverCoordinates.length - 1];
+            viewer.camera.flyTo({
+                destination: Cesium.Cartesian3.fromDegrees(lastCoord[0], lastCoord[1], 3000),
+                duration: 1.5
+            });
+        }
+    }
+
+    function applyFloodScenario() {
+        const scenarioKey = document.getElementById('floodScenario').value;
+        if (scenarioKey === 'custom' && !customFloodData) {
+            updateStatus('Bitte zuerst eine CSV-Datei laden.');
+            return;
+        }
+        createFloodOnDEM(scenarioKey);
+    }
+
+    window.onload = initViewer;
+</script>
+</body>
+</html>
